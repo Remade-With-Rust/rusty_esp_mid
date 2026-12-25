@@ -28,9 +28,29 @@ pub const MAX_DID_LEN: usize = DID_PREFIX.len() + MAX_BASE58_LEN;
 pub const MAX_MULTIBASE_LEN: usize = 1 + MAX_BASE58_LEN;
 
 /// A `did:mata` identity: the compressed public key, validated on the curve.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// The point it decodes to is kept beside it: validating the compressed key
+/// computes the point's y (a square root in the field), and
+/// [`Self::verifying_key`] would otherwise compute it again. It is a function
+/// of `pubkey`, so equality and hashing look at `pubkey` alone.
+#[derive(Clone, Copy)]
 pub struct Did {
     pubkey: [u8; PUBKEY_LEN],
+    key: VerifyingKey,
+}
+
+impl PartialEq for Did {
+    fn eq(&self, other: &Self) -> bool {
+        self.pubkey == other.pubkey
+    }
+}
+
+impl Eq for Did {}
+
+impl core::hash::Hash for Did {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.pubkey.hash(state);
+    }
 }
 
 impl Did {
@@ -43,8 +63,8 @@ impl Did {
         if pubkey[0] != 0x02 && pubkey[0] != 0x03 {
             return Err(Error::InvalidFormat);
         }
-        VerifyingKey::from_sec1_bytes(&pubkey).map_err(|_| Error::Crypto)?;
-        Ok(Did { pubkey })
+        let key = VerifyingKey::from_sec1_bytes(&pubkey).map_err(|_| Error::Crypto)?;
+        Ok(Did { pubkey, key })
     }
 
     /// From a verifying key.
@@ -53,7 +73,13 @@ impl Did {
         let point = key.to_encoded_point(true);
         let mut pubkey = [0u8; PUBKEY_LEN];
         pubkey.copy_from_slice(point.as_bytes());
-        Did { pubkey }
+        Did { pubkey, key: *key }
+    }
+
+    /// The verifying key this identity is, as it was decoded and checked to be
+    /// on the curve when the identity was built.
+    pub(crate) const fn verifying_key(&self) -> &VerifyingKey {
+        &self.key
     }
 
     /// The 33-byte SEC1-compressed public key.
@@ -192,6 +218,27 @@ mod tests {
             Did::from_pubkey(&bad),
             Err(Error::Crypto) | Err(Error::InvalidFormat)
         ));
+    }
+
+    #[test]
+    fn the_kept_point_is_the_compressed_keys_own() {
+        for seed in 0..64 {
+            let k = DeviceKey::from_seed_for_tests(&std::format!("y-{seed}"), "dev");
+            let compressed = k.verifying_key().to_encoded_point(true);
+            for d in [
+                k.did(),
+                Did::from_pubkey(compressed.as_bytes()).unwrap(),
+                Did::parse(&k.did().to_did_string()).unwrap(),
+            ] {
+                assert_eq!(d.pubkey()[..], compressed.as_bytes()[..]);
+                assert_eq!(d.verifying_key(), k.verifying_key());
+                assert_eq!(
+                    *d.verifying_key(),
+                    VerifyingKey::from_sec1_bytes(d.pubkey()).unwrap()
+                );
+                assert_eq!(d, k.did());
+            }
+        }
     }
 
     #[test]

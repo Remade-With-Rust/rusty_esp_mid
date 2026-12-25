@@ -22,7 +22,7 @@
 //! `len16` is a 2-byte big-endian length, as in the adoption envelope. The
 //! signature is [`DeviceSigner::sign_prehash`] over `sha256(message)`: P-256,
 //! 64-byte `r || s`, low-s, RFC 6979 deterministic. A verifier must reject
-//! high-s, which [`verify_prehash`] (and so [`StatusProof::verify`]) does.
+//! high-s, which [`crate::verify_prehash`] (and so [`StatusProof::verify`]) does.
 //!
 //! One signature covers the adoption too, through its hash: the verifier
 //! checks the adoption itself (its owner's signature) and that its hash and
@@ -36,7 +36,7 @@ use rusty_esp_core::error::{Error, Result};
 use sha2::Digest;
 
 use crate::did::Did;
-use crate::signer::{DeviceSigner, verify_prehash};
+use crate::signer::{DeviceSigner, verify_prehash_under};
 
 /// Domain separator.
 pub const STATUS_DOMAIN: &[u8] = b"janus-status-v1\n";
@@ -177,7 +177,7 @@ impl<'a> StatusProof<'a> {
     /// Verify `signature` under the key `device_did` names (high-s refused).
     pub fn verify(&self, signature: &[u8; 64]) -> Result<()> {
         let did = Did::parse(self.device_did)?;
-        verify_prehash(did.pubkey(), &self.prehash()?, signature)
+        verify_prehash_under(did.verifying_key(), &self.prehash()?, signature)
     }
 }
 

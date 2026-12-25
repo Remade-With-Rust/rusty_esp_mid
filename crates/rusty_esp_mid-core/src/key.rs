@@ -370,8 +370,7 @@ impl DeviceKey {
     /// Callers derive session keys from it with HKDF and a context string;
     /// never use the raw secret as a key.
     pub fn shared_secret(&self, their: &Did) -> Result<[u8; 32]> {
-        let their_pk =
-            p256::PublicKey::from_sec1_bytes(their.pubkey()).map_err(|_| Error::Crypto)?;
+        let their_pk = PublicKey::from(their.verifying_key());
         let shared = p256::ecdh::diffie_hellman(self.secret, their_pk.as_affine());
         let mut out = [0u8; 32];
         out.copy_from_slice(shared.raw_secret_bytes());
