@@ -127,14 +127,7 @@ impl Did {
         if suffix.is_empty() || suffix.len() > MAX_BASE58_LEN {
             return Err(Error::InvalidFormat);
         }
-        let mut buf = [0u8; PUBKEY_LEN + 1];
-        let n = bs58::decode(suffix)
-            .onto(&mut buf[..])
-            .map_err(|_| Error::InvalidFormat)?;
-        if n != PUBKEY_LEN {
-            return Err(Error::InvalidFormat);
-        }
-        Self::from_pubkey(&buf[..PUBKEY_LEN])
+        Self::from_pubkey(&base58_decode(suffix.as_bytes()).ok_or(Error::InvalidFormat)?)
     }
 
     /// `did:mata:<base58>` as an owned string.
@@ -219,6 +212,63 @@ fn base58_encode(bytes: &[u8; PUBKEY_LEN], out: &mut [u8]) -> Option<usize> {
     let text = &digits[start..];
     out.get_mut(..text.len())?.copy_from_slice(text);
     Some(text.len())
+}
+
+/// A digit's value by its ASCII code; `0xFF` for what is not a digit.
+const DIGIT: [u8; 128] = {
+    let mut t = [0xFF; 128];
+    let mut i = 0;
+    while i < ALPHABET.len() {
+        t[ALPHABET[i] as usize] = i as u8;
+        i += 1;
+    }
+    t
+};
+
+/// The 33 bytes that at most [`MAX_BASE58_LEN`] base58btc digits stand for,
+/// or `None` when a byte is not a digit or the value is not 33 bytes long.
+/// Five digits at a time into 32-bit limbs.
+// Out of line for the reason the encoder is.
+#[inline(never)]
+fn base58_decode(text: &[u8]) -> Option<[u8; PUBKEY_LEN]> {
+    if text.len() > MAX_BASE58_LEN {
+        return None;
+    }
+    // least significant first; 58^46 is below 2^270
+    let mut limbs = [0u32; 9];
+    let mut used = 0;
+    for five in text.chunks(5) {
+        let (mut value, mut scale) = (0u32, 1u32);
+        for &c in five {
+            let d = *DIGIT.get(usize::from(c))?;
+            if d == 0xFF {
+                return None;
+            }
+            value = value * 58 + u32::from(d);
+            scale *= 58;
+        }
+        let mut carry = value;
+        for limb in &mut limbs[..used] {
+            let wide = u64::from(*limb) * u64::from(scale) + u64::from(carry);
+            *limb = wide as u32;
+            carry = (wide >> 32) as u32;
+        }
+        if carry > 0 {
+            *limbs.get_mut(used)? = carry;
+            used += 1;
+        }
+    }
+    let mut wide = [0u8; 36];
+    for (four, limb) in wide.rchunks_exact_mut(4).zip(&limbs) {
+        four.copy_from_slice(&limb.to_be_bytes());
+    }
+    // each leading '1' is a leading zero byte, and the length counts both
+    let ones = text.iter().take_while(|&&c| c == ALPHABET[0]).count();
+    let blank = wide.iter().take_while(|&&b| b == 0).count();
+    if ones + wide.len() - blank != PUBKEY_LEN {
+        return None;
+    }
+    wide[wide.len() - PUBKEY_LEN..].try_into().ok()
 }
 
 impl fmt::Debug for Did {
@@ -348,6 +398,64 @@ mod tests {
             assert_eq!(base58_encode(&key, &mut out[..n]), Some(n));
             assert_eq!(base58_encode(&key, &mut out[..n - 1]), None);
         }
+    }
+
+    /// The decoder this one replaced.
+    fn by_bs58(text: &str) -> Option<[u8; PUBKEY_LEN]> {
+        let mut buf = [0u8; PUBKEY_LEN + 1];
+        let n = bs58::decode(text).onto(&mut buf[..]).ok()?;
+        buf[..n].try_into().ok()
+    }
+
+    #[test]
+    fn the_decoder_is_bs58s() {
+        let mut state = 0xD1B5_4A32_D192_ED03;
+        let (mut taken, mut refused) = (0, 0);
+        for i in 0..60_000usize {
+            let mut raw = [0u8; 46];
+            fill(&mut state, &mut raw);
+            let mut key: [u8; PUBKEY_LEN] = raw[..PUBKEY_LEN].try_into().unwrap();
+            let text: std::string::String = match i % 6 {
+                // keys, and keys with leading zeros
+                0 => bs58::encode(&key).into_string(),
+                1 => {
+                    key[..i / 6 % 34].fill(0);
+                    bs58::encode(&key).into_string()
+                }
+                // 1 to 35 bytes of anything
+                2 => bs58::encode(&raw[..1 + i / 6 % 35]).into_string(),
+                // digits of any length up to the longest taken
+                3 => raw[..1 + i / 6 % 46]
+                    .iter()
+                    .map(|b| char::from(ALPHABET[usize::from(*b) % 58]))
+                    .collect(),
+                // a key with one character changed to any ASCII one
+                4 => {
+                    let mut t = bs58::encode(&key).into_vec();
+                    let at = usize::from(raw[40]) % t.len();
+                    t[at] = raw[41] & 0x7F;
+                    std::string::String::from_utf8(t).unwrap()
+                }
+                // the edges: all '1', all 'z', not ASCII
+                _ => match i / 6 % 3 {
+                    0 => "1".repeat(1 + i / 18 % 46),
+                    1 => "z".repeat(1 + i / 18 % 46),
+                    _ => std::format!("{}\u{e9}", "2".repeat(i / 18 % 44)),
+                },
+            };
+            let want = if text.len() > MAX_BASE58_LEN {
+                None
+            } else {
+                by_bs58(&text)
+            };
+            assert_eq!(base58_decode(text.as_bytes()), want, "{text}");
+            if want.is_some() {
+                taken += 1
+            } else {
+                refused += 1
+            }
+        }
+        assert!(taken > 10_000 && refused > 10_000, "{taken} {refused}");
     }
 
     #[test]

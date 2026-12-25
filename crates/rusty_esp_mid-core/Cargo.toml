@@ -25,7 +25,6 @@ std = [
     "rusty_esp_core/std",
     "p256/std",
     "sha2/std",
-    "bs58/std",
     "base64/std",
     "serde?/std",
     "serde_json?/std",
@@ -35,7 +34,6 @@ std = [
 alloc = [
     "rusty_esp_core/alloc",
     "p256/alloc",
-    "bs58/alloc",
     "base64/alloc",
     "dep:serde",
     "serde?/alloc",
@@ -57,7 +55,6 @@ p256 = { workspace = true }
 ecdsa = { workspace = true }
 sha2 = { workspace = true }
 aes-gcm = { workspace = true }
-bs58 = { workspace = true }
 base64 = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -73,6 +70,8 @@ mata-cap = { workspace = true }
 tokio = { version = "1", features = ["rt", "macros"] }
 serde_json = { version = "1" }
 p256 = { version = "0.13", features = ["ecdsa", "std"] }
+# What the DID's own base58 is held to.
+bs58 = { workspace = true, features = ["std"] }
 # The high-s twin test re-encodes a JWS segment.
 base64 = { workspace = true, features = ["std"] }
 sha2 = { workspace = true, features = ["std"] }
