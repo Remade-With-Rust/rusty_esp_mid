@@ -102,15 +102,24 @@ impl<K: Kv, R: Rng> SealedKv<K, R> {
         }
         let mut sealed = 0;
         for key in keys {
-            if self.is_sealed(key)? == Some(false) {
-                let mut plain = [0u8; MAX_VALUE];
-                let Some(n) = self.inner.get(key, &mut plain)? else {
-                    continue;
-                };
-                self.put(key, &plain[..n])?;
-                plain.fill(0);
-                sealed += 1;
+            // one read answers both questions: whether it is sealed, and
+            // what it holds when it is not
+            let mut raw = [0u8; MAX_VALUE + OVERHEAD];
+            let Some(n) = self.inner.get(key, &mut raw)? else {
+                continue;
+            };
+            if raw[..n].starts_with(&MAGIC) {
+                continue;
             }
+            // in the clear, and longer than any value sealed
+            if n > MAX_VALUE {
+                raw.fill(0);
+                return Err(Error::BufferTooSmall { needed: n });
+            }
+            let stored = self.put(key, &raw[..n]);
+            raw.fill(0);
+            stored?;
+            sealed += 1;
         }
         Ok(sealed)
     }
@@ -292,6 +301,27 @@ mod tests {
             0,
             "once"
         );
+    }
+
+    #[test]
+    fn a_value_too_long_to_seal_is_refused_and_left_as_it_was() {
+        for len in [
+            MAX_VALUE + 1,
+            MAX_VALUE + OVERHEAD,
+            MAX_VALUE + OVERHEAD + 1,
+        ] {
+            let mut kv = sealed();
+            kv.inner.put("wifi.ssid", b"home").unwrap();
+            kv.inner.put("long", &std::vec![7u8; len]).unwrap();
+            kv.inner.put("wifi.psk", b"hunter22").unwrap();
+            assert_eq!(
+                kv.seal_in_place(&["wifi.ssid", "long", "wifi.psk"]),
+                Err(Error::BufferTooSmall { needed: len })
+            );
+            assert_eq!(kv.is_sealed("wifi.ssid").unwrap(), Some(true));
+            assert_eq!(raw(&kv, "long").len(), len.min(512));
+            assert_eq!(raw(&kv, "wifi.psk"), b"hunter22", "not reached");
+        }
     }
 
     #[test]
