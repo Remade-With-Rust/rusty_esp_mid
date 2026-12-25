@@ -205,6 +205,18 @@ impl OwnerPin {
 impl<'a> AdoptionFields<'a> {
     /// Validate field lengths and the capability strings.
     pub fn validate(&self) -> Result<()> {
+        self.validate_but_caps()?;
+        if self.caps.len() > MAX_CAPS {
+            return Err(Error::InvalidFormat);
+        }
+        if !self.caps.iter().all(cap_ok) {
+            return Err(Error::InvalidFormat);
+        }
+        Ok(())
+    }
+
+    /// Every rule of [`Self::validate`] but the capability strings'.
+    fn validate_but_caps(&self) -> Result<()> {
         for s in [
             self.device_did,
             self.owner_did,
@@ -217,14 +229,6 @@ impl<'a> AdoptionFields<'a> {
         }
         if self.device_did.is_empty() || self.owner_did.is_empty() {
             return Err(Error::InvalidFormat);
-        }
-        if self.caps.len() > MAX_CAPS {
-            return Err(Error::InvalidFormat);
-        }
-        for cap in self.caps.iter() {
-            if cap.len() > MAX_FIELD_LEN || crate::cap::Cap::parse(cap).is_none() {
-                return Err(Error::InvalidFormat);
-            }
         }
         if self.expires_at != 0 && self.expires_at <= self.issued_at {
             return Err(Error::InvalidFormat);
@@ -318,9 +322,16 @@ impl<'a> Adoption<'a> {
         r = rest;
         let (count, rest) = read_u8(r)?;
         r = rest;
+        if usize::from(count) > MAX_CAPS {
+            return Err(Error::InvalidFormat);
+        }
         let caps_start = r;
         for _ in 0..count {
-            let (_, rest) = read_str(r)?;
+            // checked where it is read, so the list is walked once
+            let (cap, rest) = read_str(r)?;
+            if !cap_ok(cap) {
+                return Err(Error::InvalidFormat);
+            }
             r = rest;
         }
         let caps_bytes = &caps_start[..caps_start.len() - r.len()];
@@ -347,7 +358,7 @@ impl<'a> Adoption<'a> {
             issued_at: u64::from_be_bytes(*ia),
             expires_at: u64::from_be_bytes(*ea),
         };
-        fields.validate()?;
+        fields.validate_but_caps()?;
         Ok(Adoption {
             fields,
             signature,
@@ -406,6 +417,11 @@ impl<'a> Adoption<'a> {
     pub fn grants(&self, needed: &str) -> bool {
         crate::cap::any_satisfies(self.fields.caps.iter(), needed)
     }
+}
+
+/// The rule for one capability string: its length, and that it parses.
+fn cap_ok(cap: &str) -> bool {
+    cap.len() <= MAX_FIELD_LEN && crate::cap::Cap::parse(cap).is_some()
 }
 
 struct Writer<'o> {
@@ -579,6 +595,68 @@ mod tests {
         let mut short = bytes.clone();
         short.pop();
         assert!(Adoption::decode(&short).is_err());
+    }
+
+    /// What [`Adoption::decode`] accepts passes [`AdoptionFields::validate`]
+    /// whole, and a capability list the rules refuse is refused with the
+    /// same error wherever in the list the fault is.
+    #[test]
+    fn decode_checks_every_capability() {
+        let (o, d) = (owner(), device());
+        let ddid = d.did().to_did_string();
+        let cases = [
+            "camera:snapshot",
+            "telemetry:read@home",
+            "gpio:set",
+            "ota:write",
+        ];
+        let good = signed(&o, &ddid, &cases, 3, 0);
+        let a = Adoption::decode(&good).unwrap();
+        assert_eq!(a.fields.validate(), Ok(()));
+        let mut refused = 0;
+        for cap in cases {
+            let at = good
+                .windows(cap.len())
+                .position(|w| w == cap.as_bytes())
+                .unwrap();
+            for i in 0..cap.len() {
+                for b in [b':', b'@', b'x', 0xFF] {
+                    let mut bad = good.clone();
+                    bad[at + i] = b;
+                    let text = core::str::from_utf8(&bad[at..at + cap.len()]).ok();
+                    let ok = text.is_some_and(|t| crate::cap::Cap::parse(t).is_some());
+                    match Adoption::decode(&bad) {
+                        Ok(a) => {
+                            assert!(ok, "{text:?}");
+                            assert_eq!(a.fields.validate(), Ok(()));
+                        }
+                        Err(e) => {
+                            assert!(!ok, "{text:?}");
+                            assert_eq!(e, Error::InvalidFormat);
+                            refused += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(refused > 50, "{refused}");
+        // one more than the most allowed, each of them good
+        let count_at = good
+            .windows(2 + 15)
+            .position(|w| w[2..] == *b"camera:snapshot");
+        let at = count_at.unwrap() - 1;
+        assert_eq!(good[at], 4);
+        let mut many = good[..at].to_vec();
+        many.push(33);
+        for _ in 0..33 {
+            many.extend_from_slice(&[0, 3]);
+            many.extend_from_slice(b"a:b");
+        }
+        many.extend_from_slice(&good[good.len() - 20 - SIG_LEN..]);
+        assert_eq!(Adoption::decode(&many).err(), Some(Error::InvalidFormat));
+        many[at] = 32;
+        many.drain(at + 1..at + 6);
+        assert_eq!(Adoption::decode(&many).unwrap().fields.caps.len(), 32);
     }
 
     #[test]
