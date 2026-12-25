@@ -364,6 +364,27 @@ pub fn check_statement(
     })
 }
 
+/// The value of `key`, in a buffer of its own size: asked for its length
+/// first, so an absent key costs no buffer at all and a present one no more
+/// than it is. Longer than `max` is `BufferTooSmall`, as it is for a caller
+/// that offers `max` bytes.
+fn get_sized<K: Kv + ?Sized>(kv: &K, key: &str, max: usize) -> Result<Option<Vec<u8>>> {
+    let needed = match kv.get(key, &mut []) {
+        Ok(None) => return Ok(None),
+        Ok(Some(_)) => 0,
+        Err(Error::BufferTooSmall { needed }) => needed,
+        Err(e) => return Err(e),
+    };
+    if needed > max {
+        return Err(Error::BufferTooSmall { needed });
+    }
+    let mut value = vec![0u8; needed];
+    Ok(kv.get(key, &mut value)?.map(|n| {
+        value.truncate(n);
+        value
+    }))
+}
+
 fn stored_pin<I: Kv + ?Sized>(identity: &I) -> Result<Option<OwnerPin>> {
     let mut buf = [0u8; OwnerPin::LEN];
     match identity.get(KV_OWNER_PIN, &mut buf)? {
@@ -404,13 +425,11 @@ impl Stored {
 /// mesh's adoption (no kind key). Bytes that parse as neither, or that name
 /// another device, are not presented: `None`.
 pub fn stored<I: Kv + ?Sized>(identity: &I, my_did: &str) -> Result<Option<Stored>> {
-    let mut bytes = vec![0u8; ADOPT_MAX];
-    let n = match identity.get(KV_ADOPTION, &mut bytes) {
-        Ok(Some(n)) => n,
+    let bytes = match get_sized(identity, KV_ADOPTION, ADOPT_MAX) {
+        Ok(Some(b)) => b,
         Ok(None) | Err(Error::BufferTooSmall { .. }) => return Ok(None),
         Err(e) => return Err(e),
     };
-    bytes.truncate(n);
     let mut kind = [0u8; 32];
     let is_statement = match identity.get(KV_ADOPTION_KIND, &mut kind) {
         Ok(Some(k)) => &kind[..k] == KIND_MATA_STATEMENT.as_bytes(),
@@ -465,9 +484,8 @@ pub fn apply<S: Kv + ?Sized, I: Kv + ?Sized>(
     identity: &mut I,
     my_did: &str,
 ) -> Result<Outcome> {
-    let mut container = vec![0u8; ADOPT_MAX];
-    let n = match settings.get(SETTINGS_ADOPT, &mut container) {
-        Ok(Some(n)) => n,
+    let container = match get_sized(settings, SETTINGS_ADOPT, ADOPT_MAX) {
+        Ok(Some(c)) => c,
         Ok(None) => return Ok(Outcome::Nothing),
         // longer than any adoption may be: refused, and cleared
         Err(Error::BufferTooSmall { .. }) => {
@@ -476,7 +494,6 @@ pub fn apply<S: Kv + ?Sized, I: Kv + ?Sized>(
         }
         Err(e) => return Err(e),
     };
-    container.truncate(n);
 
     let checked = match check_statement(&container, my_did) {
         Ok(c) => c,
