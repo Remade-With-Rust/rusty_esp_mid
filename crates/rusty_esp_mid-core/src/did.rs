@@ -160,19 +160,65 @@ impl Did {
     }
 }
 
-fn write_with_prefix<'o>(prefix: &[u8], bytes: &[u8], out: &'o mut [u8]) -> Result<&'o str> {
+fn write_with_prefix<'o>(
+    prefix: &[u8],
+    bytes: &[u8; PUBKEY_LEN],
+    out: &'o mut [u8],
+) -> Result<&'o str> {
     let needed_min = prefix.len() + 1;
     if out.len() < needed_min {
         return Err(Error::BufferTooSmall { needed: needed_min });
     }
     out[..prefix.len()].copy_from_slice(prefix);
-    let n = bs58::encode(bytes)
-        .onto(&mut out[prefix.len()..])
-        .map_err(|_| Error::BufferTooSmall {
-            needed: prefix.len() + MAX_BASE58_LEN,
-        })?;
+    let n = base58_encode(bytes, &mut out[prefix.len()..]).ok_or(Error::BufferTooSmall {
+        needed: prefix.len() + MAX_BASE58_LEN,
+    })?;
     let end = prefix.len() + n;
     core::str::from_utf8(&out[..end]).map_err(|_| Error::Corrupt)
+}
+
+/// The base58btc digits.
+const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// Base58btc of a compressed key into `out`; the length, or `None` when it
+/// does not fit. The digits are worked out four at a time: a limb below
+/// 58^4 times 256 plus a carry still fits a `u32`, so the same long division
+/// a digit-at-a-time encoder does takes a quarter of the steps.
+// Kept out of line: inlined, its large frame comes to its callers, and at
+// opt-level "z" LLVM then shares their prologues with the field arithmetic.
+#[inline(never)]
+fn base58_encode(bytes: &[u8; PUBKEY_LEN], out: &mut [u8]) -> Option<usize> {
+    const LIMB: u32 = 58 * 58 * 58 * 58;
+    // least significant first; 12 limbs hold 48 digits, 33 bytes need 46
+    let mut limbs = [0u32; 12];
+    let mut used = 0;
+    for &b in bytes {
+        let mut carry = u32::from(b);
+        for limb in &mut limbs[..used] {
+            carry += *limb << 8;
+            *limb = carry % LIMB;
+            carry /= LIMB;
+        }
+        if carry > 0 {
+            *limbs.get_mut(used)? = carry;
+            used += 1;
+        }
+    }
+    // a leading zero byte is a leading '1'
+    let zeros = bytes.iter().take_while(|&&b| b == 0).count();
+    let mut digits = [ALPHABET[0]; 48];
+    for (four, &limb) in digits.rchunks_exact_mut(4).zip(&limbs[..used]) {
+        let mut rest = limb;
+        for d in four.iter_mut().rev() {
+            *d = ALPHABET[(rest % 58) as usize];
+            rest /= 58;
+        }
+    }
+    let blank = digits.iter().take_while(|&&d| d == ALPHABET[0]).count();
+    let start = blank.checked_sub(zeros)?;
+    let text = &digits[start..];
+    out.get_mut(..text.len())?.copy_from_slice(text);
+    Some(text.len())
 }
 
 impl fmt::Debug for Did {
@@ -268,6 +314,39 @@ mod tests {
                 Did::from_uncompressed(compressed.as_bytes()),
                 Err(Error::InvalidFormat)
             );
+        }
+    }
+
+    /// xorshift64*, the same inputs on every machine.
+    fn fill(state: &mut u64, out: &mut [u8]) {
+        for b in out {
+            *state ^= *state >> 12;
+            *state ^= *state << 25;
+            *state ^= *state >> 27;
+            *b = (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+        }
+    }
+
+    #[test]
+    fn the_encoder_is_bs58s() {
+        let mut state = 0x9E37_79B9_7F4A_7C15;
+        for i in 0..40_000usize {
+            let mut key = [0u8; PUBKEY_LEN];
+            fill(&mut state, &mut key);
+            match i % 8 {
+                0 => key[..i / 8 % 34].fill(0),
+                1 => key[i / 8 % 33..].fill(0),
+                2 => key[..i / 8 % 34].fill(0xFF),
+                3 => key = [(i / 8) as u8; PUBKEY_LEN],
+                _ => key[0] = 2 | (key[0] & 1),
+            }
+            let want = bs58::encode(&key).into_string();
+            let mut out = [0u8; 64];
+            let n = base58_encode(&key, &mut out).unwrap();
+            assert_eq!(&out[..n], want.as_bytes(), "{key:02x?}");
+            // it fits exactly, and one byte less is refused
+            assert_eq!(base58_encode(&key, &mut out[..n]), Some(n));
+            assert_eq!(base58_encode(&key, &mut out[..n - 1]), None);
         }
     }
 
