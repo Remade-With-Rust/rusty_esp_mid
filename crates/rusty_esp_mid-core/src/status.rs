@@ -213,7 +213,7 @@ mod document {
 
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use serde_json::{Map, Value, json};
+    use serde_json::{Map, Value};
 
     use super::StatusProof;
 
@@ -259,25 +259,37 @@ mod document {
         "device_sig",
     ];
 
+    /// An object of one field.
+    fn object(key: &str, value: Value) -> Value {
+        let mut map = Map::new();
+        map.insert(key.to_string(), value);
+        Value::Object(map)
+    }
+
     impl StatusDocument<'_> {
         /// `"ready"`, or `{"paired":{"owner_did":…}}` once adopted.
         fn pair(&self) -> Value {
             match &self.adoption {
                 None => Value::from("ready"),
-                Some(a) => json!({ "paired": { "owner_did": a.owner_did } }),
+                Some(a) => object("paired", object("owner_did", a.owner_did.into())),
             }
         }
 
         /// The body without a nonce: the discovery fields only.
         #[must_use]
         pub fn plain(&self) -> Value {
-            json!({
-                "pair": self.pair(),
-                "maker_did": self.maker_did,
-                "model": self.model,
-                "device_did": self.device_did,
-                "node_id": self.node_id,
-            })
+            let mut out = Map::new();
+            self.discovery(&mut out);
+            Value::Object(out)
+        }
+
+        /// The discovery fields, into the map that is served.
+        fn discovery(&self, out: &mut Map<String, Value>) {
+            out.insert("pair".to_string(), self.pair());
+            out.insert("maker_did".to_string(), self.maker_did.into());
+            out.insert("model".to_string(), self.model.into());
+            out.insert("device_did".to_string(), self.device_did.into());
+            out.insert("node_id".to_string(), self.node_id.into());
         }
 
         /// The body for `?nonce=`: the discovery fields, the adoption, the
@@ -301,9 +313,7 @@ mod document {
                     out.insert(k.clone(), v.clone());
                 }
             }
-            if let Value::Object(plain) = self.plain() {
-                out.extend(plain);
-            }
+            self.discovery(&mut out);
             if let Some(a) = &self.adoption {
                 out.insert("owner_did".to_string(), a.owner_did.into());
                 out.insert("adoption_kind".to_string(), a.kind.into());
