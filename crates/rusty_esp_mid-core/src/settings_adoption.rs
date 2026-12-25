@@ -132,15 +132,16 @@ impl Field<'_> {
     }
 }
 
-/// The fields `keys` of the JSON object `de` reads, without building the rest of
+/// The fields `keys` of the JSON object `json`, without building the rest of
 /// it. The whole document is still parsed, by the calls that parse it into a
 /// `serde_json::Value`, so exactly the documents that are not JSON are
 /// refused. As there: the last of two equal keys is the one taken, and a
 /// document that is not an object has no fields.
-fn pick<'de, R: serde_json::de::Read<'de>, const N: usize>(
-    mut de: serde_json::Deserializer<R>,
+fn pick<'de, const N: usize>(
+    json: &'de str,
     keys: [&str; N],
 ) -> serde_json::Result<[Field<'de>; N]> {
+    let mut de = serde_json::Deserializer::from_str(json);
     let mut found = core::array::from_fn(|_| Field::Other);
     Top {
         keys: &keys,
@@ -149,6 +150,12 @@ fn pick<'de, R: serde_json::de::Read<'de>, const N: usize>(
     .deserialize(&mut de)?;
     de.end()?;
     Ok(found)
+}
+
+/// [`pick`] from bytes. They are checked to be UTF-8 once, whole, rather
+/// than again at every string in them; a document that is not is not JSON.
+fn pick_utf8<'de, const N: usize>(json: &'de [u8], keys: [&str; N]) -> Option<[Field<'de>; N]> {
+    pick(core::str::from_utf8(json).ok()?, keys).ok()
 }
 
 /// The document itself: its object's wanted fields go to `found`.
@@ -299,9 +306,8 @@ pub fn check_statement(
     container: &[u8],
     my_did: &str,
 ) -> core::result::Result<Checked, &'static str> {
-    let from_slice = serde_json::Deserializer::from_slice;
     let [content, jws] =
-        pick(from_slice(container), ["content", "jws"]).map_err(|_| "the container is not JSON")?;
+        pick_utf8(container, ["content", "jws"]).ok_or("the container is not JSON")?;
     let content = content.text().ok_or("the container has no content text")?;
     let jws = jws.text().ok_or("the container has no jws text")?;
 
@@ -312,8 +318,7 @@ pub fn check_statement(
         return Err("the jws is not three parts");
     };
     let header = b64(h).map_err(|_| "the jws header is not base64url")?;
-    let [alg, typ] =
-        pick(from_slice(&header), ["alg", "typ"]).map_err(|_| "the jws header is not JSON")?;
+    let [alg, typ] = pick_utf8(&header, ["alg", "typ"]).ok_or("the jws header is not JSON")?;
     if alg.text() != Some("ES256") || typ.text() != Some("JWT") {
         return Err("the jws header is not ES256/JWT");
     }
@@ -321,8 +326,8 @@ pub fn check_statement(
         return Err("the jws signature is not 64 bytes");
     }
     let payload = b64(p).map_err(|_| "the jws payload is not base64url")?;
-    let [context, iss, declared] = pick(from_slice(&payload), ["context", "iss", "content_hash"])
-        .map_err(|_| "the jws payload is not JSON")?;
+    let [context, iss, declared] = pick_utf8(&payload, ["context", "iss", "content_hash"])
+        .ok_or("the jws payload is not JSON")?;
     if context.text() != Some(STATEMENT_CONTEXT) {
         return Err("the statement's context is not janus-adoption-v1");
     }
@@ -332,11 +337,9 @@ pub fn check_statement(
         return Err("the content_hash does not match the content");
     }
 
-    let [v, device_did, owner_did, roster_version] = pick(
-        serde_json::Deserializer::from_str(content),
-        ["v", "device_did", "owner_did", "roster_version"],
-    )
-    .map_err(|_| "the content is not JSON")?;
+    let [v, device_did, owner_did, roster_version] =
+        pick(content, ["v", "device_did", "owner_did", "roster_version"])
+            .map_err(|_| "the content is not JSON")?;
     if v.count() != Some(1) {
         return Err("the content is not version 1");
     }
