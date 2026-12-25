@@ -37,15 +37,17 @@
 //! first adoption. Only a hand on the device asks for it (the firmware's
 //! button), never a message.
 
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rusty_esp_core::error::{Error, Result};
 use rusty_esp_core::hal::Kv;
-use serde_json::Value;
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use crate::adoption::{KV_ADOPTION, KV_OWNER_PIN, OwnerPin};
 use crate::did::Did;
@@ -104,12 +106,186 @@ pub struct Checked {
     pub pin: OwnerPin,
 }
 
-fn field<'v>(v: &'v Value, key: &str) -> Option<&'v Value> {
-    v.as_object()?.get(key)
+/// One field of a JSON object, as far as a statement asks: its text, its
+/// whole number, or neither.
+#[derive(Debug, Default)]
+enum Field<'a> {
+    #[default]
+    Other,
+    Text(Cow<'a, str>),
+    Count(u64),
 }
 
-fn text<'v>(v: &'v Value, key: &str) -> Option<&'v str> {
-    field(v, key)?.as_str()
+impl Field<'_> {
+    fn text(&self) -> Option<&str> {
+        match self {
+            Field::Text(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    fn count(&self) -> Option<u64> {
+        match self {
+            Field::Count(n) => Some(*n),
+            _ => None,
+        }
+    }
+}
+
+/// The fields `keys` of the JSON object `de` reads, without building the rest of
+/// it. The whole document is still parsed, by the calls that parse it into a
+/// `serde_json::Value`, so exactly the documents that are not JSON are
+/// refused. As there: the last of two equal keys is the one taken, and a
+/// document that is not an object has no fields.
+fn pick<'de, R: serde_json::de::Read<'de>, const N: usize>(
+    mut de: serde_json::Deserializer<R>,
+    keys: [&str; N],
+) -> serde_json::Result<[Field<'de>; N]> {
+    let mut found = core::array::from_fn(|_| Field::Other);
+    Top {
+        keys: &keys,
+        found: &mut found,
+    }
+    .deserialize(&mut de)?;
+    de.end()?;
+    Ok(found)
+}
+
+/// The document itself: its object's wanted fields go to `found`.
+struct Top<'k, 'de> {
+    keys: &'k [&'k str],
+    found: &'k mut [Field<'de>],
+}
+
+/// A value inside it: kept when it is one asked for, parsed and dropped
+/// when not.
+struct Inner {
+    keep: bool,
+}
+
+/// Which of the keys asked for a key is.
+struct Which<'k>(&'k [&'k str]);
+
+impl<'de> DeserializeSeed<'de> for Top<'_, 'de> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> core::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Inner {
+    type Value = Field<'de>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> core::result::Result<Field<'de>, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Which<'_> {
+    type Value = Option<usize>;
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        d: D,
+    ) -> core::result::Result<Option<usize>, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Which<'_> {
+    type Value = Option<usize>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a key")
+    }
+    fn visit_str<E>(self, key: &str) -> core::result::Result<Option<usize>, E> {
+        Ok(self.0.iter().position(|k| *k == key))
+    }
+}
+
+impl<'de> Visitor<'de> for Top<'_, 'de> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_bool<E>(self, _: bool) -> core::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> core::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> core::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> core::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> core::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> core::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> core::result::Result<(), A::Error> {
+        while seq.next_element_seed(Inner { keep: false })?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> core::result::Result<(), A::Error> {
+        while let Some(which) = map.next_key_seed(Which(self.keys))? {
+            let field = map.next_value_seed(Inner {
+                keep: which.is_some(),
+            })?;
+            if let Some(slot) = which.and_then(|i| self.found.get_mut(i)) {
+                *slot = field;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Visitor<'de> for Inner {
+    type Value = Field<'de>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_bool<E>(self, _: bool) -> core::result::Result<Field<'de>, E> {
+        Ok(Field::Other)
+    }
+    fn visit_i64<E>(self, v: i64) -> core::result::Result<Field<'de>, E> {
+        Ok(u64::try_from(v).map_or(Field::Other, Field::Count))
+    }
+    fn visit_u64<E>(self, v: u64) -> core::result::Result<Field<'de>, E> {
+        Ok(Field::Count(v))
+    }
+    fn visit_f64<E>(self, _: f64) -> core::result::Result<Field<'de>, E> {
+        Ok(Field::Other)
+    }
+    fn visit_borrowed_str<E>(self, v: &'de str) -> core::result::Result<Field<'de>, E> {
+        Ok(Field::Text(Cow::Borrowed(v)))
+    }
+    fn visit_str<E>(self, v: &str) -> core::result::Result<Field<'de>, E> {
+        Ok(if self.keep {
+            Field::Text(Cow::Owned(v.into()))
+        } else {
+            Field::Other
+        })
+    }
+    fn visit_unit<E>(self) -> core::result::Result<Field<'de>, E> {
+        Ok(Field::Other)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> core::result::Result<Field<'de>, A::Error> {
+        while seq.next_element_seed(Inner { keep: false })?.is_some() {}
+        Ok(Field::Other)
+    }
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> core::result::Result<Field<'de>, A::Error> {
+        while map.next_key_seed(Which(&[]))?.is_some() {
+            map.next_value_seed(Inner { keep: false })?;
+        }
+        Ok(Field::Other)
+    }
 }
 
 fn b64(part: &str) -> Result<Vec<u8>> {
@@ -123,10 +299,11 @@ pub fn check_statement(
     container: &[u8],
     my_did: &str,
 ) -> core::result::Result<Checked, &'static str> {
-    let outer: Value =
-        serde_json::from_slice(container).map_err(|_| "the container is not JSON")?;
-    let content = text(&outer, "content").ok_or("the container has no content text")?;
-    let jws = text(&outer, "jws").ok_or("the container has no jws text")?;
+    let from_slice = serde_json::Deserializer::from_slice;
+    let [content, jws] =
+        pick(from_slice(container), ["content", "jws"]).map_err(|_| "the container is not JSON")?;
+    let content = content.text().ok_or("the container has no content text")?;
+    let jws = jws.text().ok_or("the container has no jws text")?;
 
     let mut parts = jws.split('.');
     let (Some(h), Some(p), Some(s), None) =
@@ -134,40 +311,44 @@ pub fn check_statement(
     else {
         return Err("the jws is not three parts");
     };
-    let header: Value =
-        serde_json::from_slice(&b64(h).map_err(|_| "the jws header is not base64url")?)
-            .map_err(|_| "the jws header is not JSON")?;
-    if text(&header, "alg") != Some("ES256") || text(&header, "typ") != Some("JWT") {
+    let header = b64(h).map_err(|_| "the jws header is not base64url")?;
+    let [alg, typ] =
+        pick(from_slice(&header), ["alg", "typ"]).map_err(|_| "the jws header is not JSON")?;
+    if alg.text() != Some("ES256") || typ.text() != Some("JWT") {
         return Err("the jws header is not ES256/JWT");
     }
     if b64(s).map(|sig| sig.len()) != Ok(64) {
         return Err("the jws signature is not 64 bytes");
     }
-    let payload: Value =
-        serde_json::from_slice(&b64(p).map_err(|_| "the jws payload is not base64url")?)
-            .map_err(|_| "the jws payload is not JSON")?;
-    if text(&payload, "context") != Some(STATEMENT_CONTEXT) {
+    let payload = b64(p).map_err(|_| "the jws payload is not base64url")?;
+    let [context, iss, declared] = pick(from_slice(&payload), ["context", "iss", "content_hash"])
+        .map_err(|_| "the jws payload is not JSON")?;
+    if context.text() != Some(STATEMENT_CONTEXT) {
         return Err("the statement's context is not janus-adoption-v1");
     }
-    let iss = text(&payload, "iss").ok_or("the statement has no iss")?;
-    let declared = text(&payload, "content_hash").ok_or("the statement has no content_hash")?;
+    let iss = iss.text().ok_or("the statement has no iss")?;
+    let declared = declared.text().ok_or("the statement has no content_hash")?;
     if declared != URL_SAFE_NO_PAD.encode(crate::sha256(content.as_bytes())) {
         return Err("the content_hash does not match the content");
     }
 
-    let body: Value = serde_json::from_str(content).map_err(|_| "the content is not JSON")?;
-    if field(&body, "v").and_then(Value::as_u64) != Some(1) {
+    let [v, device_did, owner_did, roster_version] = pick(
+        serde_json::Deserializer::from_str(content),
+        ["v", "device_did", "owner_did", "roster_version"],
+    )
+    .map_err(|_| "the content is not JSON")?;
+    if v.count() != Some(1) {
         return Err("the content is not version 1");
     }
-    if text(&body, "device_did") != Some(my_did) {
+    if device_did.text() != Some(my_did) {
         return Err("the adoption is for another device");
     }
-    let owner_did = text(&body, "owner_did").ok_or("the content has no owner_did")?;
+    let owner_did = owner_did.text().ok_or("the content has no owner_did")?;
     if owner_did != iss {
         return Err("the content's owner is not the statement's issuer");
     }
-    let roster_version = field(&body, "roster_version")
-        .and_then(Value::as_u64)
+    let roster_version = roster_version
+        .count()
         .and_then(|v| u32::try_from(v).ok())
         .ok_or("the content has no roster_version")?;
     let owner = Did::parse(owner_did).map_err(|_| "the owner is not a key did:mata")?;
@@ -349,6 +530,7 @@ mod tests {
     use alloc::format;
     use alloc::string::ToString;
     use rusty_esp_core::hal::host::MemoryKv;
+    use serde_json::Value;
 
     fn did_of(key: &DeviceKey) -> String {
         let mut buf = [0u8; 64];
@@ -635,5 +817,228 @@ mod dyn_tests {
         let mut s: alloc::boxed::Box<dyn Kv> = alloc::boxed::Box::new(MemoryKv::new());
         let mut id: alloc::boxed::Box<dyn Kv> = alloc::boxed::Box::new(MemoryKv::new());
         assert_eq!(apply(&mut *s, &mut *id, "did:mata:x"), Ok(Outcome::Nothing));
+    }
+}
+
+/// The check as it was over `serde_json::Value` trees, and the two held
+/// together: the same owner, the same pin and the same refusal, for whole
+/// statements, for statements broken at each layer and for bytes that are
+/// not JSON.
+#[cfg(all(test, feature = "std"))]
+mod by_value {
+    use super::*;
+    use crate::key::DeviceKey;
+    use serde_json::{Value, json};
+
+    fn field<'v>(v: &'v Value, key: &str) -> Option<&'v Value> {
+        v.as_object()?.get(key)
+    }
+
+    fn text<'v>(v: &'v Value, key: &str) -> Option<&'v str> {
+        field(v, key)?.as_str()
+    }
+
+    fn check(container: &[u8], my_did: &str) -> core::result::Result<Checked, &'static str> {
+        let outer: Value =
+            serde_json::from_slice(container).map_err(|_| "the container is not JSON")?;
+        let content = text(&outer, "content").ok_or("the container has no content text")?;
+        let jws = text(&outer, "jws").ok_or("the container has no jws text")?;
+
+        let mut parts = jws.split('.');
+        let (Some(h), Some(p), Some(s), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err("the jws is not three parts");
+        };
+        let header: Value =
+            serde_json::from_slice(&b64(h).map_err(|_| "the jws header is not base64url")?)
+                .map_err(|_| "the jws header is not JSON")?;
+        if text(&header, "alg") != Some("ES256") || text(&header, "typ") != Some("JWT") {
+            return Err("the jws header is not ES256/JWT");
+        }
+        if b64(s).map(|sig| sig.len()) != Ok(64) {
+            return Err("the jws signature is not 64 bytes");
+        }
+        let payload: Value =
+            serde_json::from_slice(&b64(p).map_err(|_| "the jws payload is not base64url")?)
+                .map_err(|_| "the jws payload is not JSON")?;
+        if text(&payload, "context") != Some(STATEMENT_CONTEXT) {
+            return Err("the statement's context is not janus-adoption-v1");
+        }
+        let iss = text(&payload, "iss").ok_or("the statement has no iss")?;
+        let declared = text(&payload, "content_hash").ok_or("the statement has no content_hash")?;
+        if declared != URL_SAFE_NO_PAD.encode(crate::sha256(content.as_bytes())) {
+            return Err("the content_hash does not match the content");
+        }
+
+        let body: Value = serde_json::from_str(content).map_err(|_| "the content is not JSON")?;
+        if field(&body, "v").and_then(Value::as_u64) != Some(1) {
+            return Err("the content is not version 1");
+        }
+        if text(&body, "device_did") != Some(my_did) {
+            return Err("the adoption is for another device");
+        }
+        let owner_did = text(&body, "owner_did").ok_or("the content has no owner_did")?;
+        if owner_did != iss {
+            return Err("the content's owner is not the statement's issuer");
+        }
+        let roster_version = field(&body, "roster_version")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or("the content has no roster_version")?;
+        let owner = Did::parse(owner_did).map_err(|_| "the owner is not a key did:mata")?;
+        Ok(Checked {
+            owner_did: owner_did.into(),
+            pin: OwnerPin {
+                genesis_pubkey: *owner.pubkey(),
+                roster_version,
+            },
+        })
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % n
+        }
+        /// `text` with one small change: a byte, a cut, a doubled run or a
+        /// token of JSON put in.
+        fn change(&mut self, text: &[u8]) -> Vec<u8> {
+            const TOKENS: [&[u8]; 14] = [
+                b"1e999",
+                b"-0",
+                b"-1",
+                b"1.0",
+                b"null",
+                b"[",
+                b"{",
+                b"}",
+                b"]",
+                b"\"",
+                b"\\ud800",
+                b"\\u0041",
+                b",",
+                b"[[1,{\"v\":2}],true]",
+            ];
+            let mut t = text.to_vec();
+            let at = self.below(t.len());
+            match self.below(4) {
+                0 => t[at] = self.below(256) as u8,
+                1 => t.truncate(at),
+                2 => {
+                    let end = (at + 1 + self.below(24)).min(t.len());
+                    let run = t[at..end].to_vec();
+                    t.splice(at..at, run);
+                }
+                _ => {
+                    let token = TOKENS[self.below(TOKENS.len())];
+                    t.splice(at..at, token.iter().copied());
+                }
+            }
+            t
+        }
+    }
+
+    /// The container around these parts; the signature is a stand-in, since
+    /// the check is structural.
+    fn sealed(header: &[u8], payload: &[u8], content: &str) -> Vec<u8> {
+        let mut jws = URL_SAFE_NO_PAD.encode(header);
+        jws.push('.');
+        jws.push_str(&URL_SAFE_NO_PAD.encode(payload));
+        jws.push('.');
+        jws.push_str(&URL_SAFE_NO_PAD.encode([7u8; 64]));
+        json!({ "content": content, "jws": jws })
+            .to_string()
+            .into_bytes()
+    }
+
+    #[test]
+    fn the_picked_fields_decide_as_the_trees_did() {
+        let me = DeviceKey::from_seed_for_tests("pick", "cam-1")
+            .did()
+            .to_did_string();
+        let owner = DeviceKey::from_seed_for_tests("pick-owner", "phone");
+        let owner_did = owner.did().to_did_string();
+        let header = br#"{"alg":"ES256","typ":"JWT"}"#;
+        let content = json!({
+            "v": 1, "device_did": me, "owner_did": owner_did, "roster_version": 3,
+            "caps": ["camera:view", "camera:stream@hall"], "iat": 1_700_000_000u64,
+            "exp": 1.9e9, "name": "la cam\u{e9}ra \"du\" salon\n",
+        })
+        .to_string();
+        let payload = |content: &str| {
+            json!({
+                "iss": owner_did, "context": STATEMENT_CONTEXT, "nonce": null,
+                "content_hash": URL_SAFE_NO_PAD.encode(crate::sha256(content.as_bytes())),
+                "embedded_roster_chain": [], "embedded_genesis_roster": { "did": owner_did, "version": 1 },
+            })
+            .to_string()
+        };
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let (mut taken, mut reasons) = (0, std::collections::BTreeSet::new());
+        let mut hold = |container: &[u8]| {
+            let got = check_statement(container, &me);
+            assert_eq!(
+                got,
+                check(container, &me),
+                "{}",
+                String::from_utf8_lossy(container)
+            );
+            match got {
+                Ok(_) => taken += 1,
+                Err(why) => {
+                    reasons.insert(why);
+                }
+            }
+        };
+        let good = sealed(header, payload(&content).as_bytes(), &content);
+        hold(&good);
+        for doc in [
+            "",
+            "null",
+            "[1,2]",
+            "7",
+            "\"x\"",
+            "{}",
+            "1e999",
+            "{\"content\":1}",
+        ] {
+            hold(doc.as_bytes());
+            hold(&sealed(header, payload(doc).as_bytes(), doc));
+            hold(&sealed(header, doc.as_bytes(), &content));
+            hold(&sealed(
+                doc.as_bytes(),
+                payload(&content).as_bytes(),
+                &content,
+            ));
+        }
+        // the last of two equal keys, and nesting to the parser's limit
+        for doc in [
+            content.replacen('{', "{\"v\":2,", 1),
+            content.replacen('}', ",\"v\":2}", 1),
+        ] {
+            hold(&sealed(header, payload(&doc).as_bytes(), &doc));
+        }
+        for deep in 125..=129 {
+            let (open, close) = ("[".repeat(deep), "]".repeat(deep));
+            let doc = content.replacen('{', &std::format!("{{\"x\":{open}{close},"), 1);
+            hold(&sealed(header, payload(&doc).as_bytes(), &doc));
+        }
+        for _ in 0..4_000 {
+            hold(&rng.change(&good));
+            let c = rng.change(content.as_bytes());
+            if let Ok(c) = core::str::from_utf8(&c) {
+                hold(&sealed(header, payload(c).as_bytes(), c));
+            }
+            let p = rng.change(payload(&content).as_bytes());
+            hold(&sealed(header, &p, &content));
+            let h = rng.change(header);
+            hold(&sealed(&h, payload(&content).as_bytes(), &content));
+        }
+        assert!(taken > 1_000, "{taken}");
+        assert!(reasons.len() >= 14, "{reasons:?}");
     }
 }
