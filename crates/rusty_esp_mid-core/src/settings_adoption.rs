@@ -422,8 +422,11 @@ impl Stored {
 
 /// The adoption in `identity`, if it holds one for `my_did`: a statement
 /// [`apply`] stored (its kind key says so), or a v1 envelope stored by the
-/// mesh's adoption (no kind key). Bytes that parse as neither, or that name
-/// another device, are not presented: `None`.
+/// mesh's adoption or the setup session. Those write no kind key and do not
+/// remove one a statement left, so bytes that begin as an envelope does are
+/// read as one whatever the kind key says; no JSON begins that way. Bytes
+/// that parse as neither, or that name another device, are not presented:
+/// `None`.
 pub fn stored<I: Kv + ?Sized>(identity: &I, my_did: &str) -> Result<Option<Stored>> {
     let bytes = match get_sized(identity, KV_ADOPTION, ADOPT_MAX) {
         Ok(Some(b)) => b,
@@ -440,6 +443,7 @@ pub fn stored<I: Kv + ?Sized>(identity: &I, my_did: &str) -> Result<Option<Store
     let mut flag = [0u8; 1];
     let provisional =
         matches!(identity.get(KV_PIN_PROVISIONAL, &mut flag), Ok(Some(1))) && flag[0] == 1;
+    let is_statement = is_statement && !bytes.starts_with(crate::adoption::ADOPTION_DOMAIN);
     let (owner_did, kind) = if is_statement {
         match check_statement(&bytes, my_did) {
             Ok(c) => (c.owner_did, KIND_MATA_STATEMENT),
@@ -678,6 +682,46 @@ mod tests {
         assert_eq!(got.owner_did, owner);
         assert!(!got.provisional);
         assert_eq!(got.bytes, env);
+    }
+
+    /// The mesh and the setup session replace a statement with a v1 envelope
+    /// under the same key, and know nothing of the kind key beside it.
+    #[test]
+    fn an_envelope_that_replaced_a_statement_is_read_back() {
+        let (device, owner, other) = setup();
+        let owner_key = DeviceKey::from_seed_for_tests("settings-adopt-owner", "o");
+        let pubkey = *owner_key.did().pubkey();
+        let (mut s, mut id) = (MemoryKv::new(), MemoryKv::new());
+        let c = container(&device, &owner, &owner, 1, STATEMENT_CONTEXT);
+        s.put(SETTINGS_ADOPT, &c).unwrap();
+        apply(&mut s, &mut id, &device).unwrap();
+        let fields = crate::adoption::AdoptionFields {
+            device_did: &device,
+            owner_did: &owner,
+            owner_genesis_pubkey: &pubkey,
+            hub_endpoint_id: &[0; 32],
+            hub_relay: "",
+            hub_host: "",
+            caps: crate::adoption::CapList::Slice(&[]),
+            roster_version: 2,
+            issued_at: 1_700_000_000,
+            expires_at: 0,
+        };
+        let mut env = vec![0u8; fields.canonical_len() + 64];
+        fields.sign_into(&owner_key, &mut env).unwrap();
+        id.put(KV_ADOPTION, &env).unwrap();
+
+        let got = stored(&id, &device).unwrap().unwrap();
+        assert_eq!(got.kind, crate::status::KIND_ADOPTION_V1);
+        assert_eq!(got.owner_did, owner);
+        assert_eq!(got.bytes, env);
+        // the mark is not this function's to clear
+        assert!(got.provisional);
+        assert_eq!(stored(&id, &other), Ok(None));
+        // and a broken one is still not presented
+        env[20] ^= 0xFF;
+        id.put(KV_ADOPTION, &env).unwrap();
+        assert_eq!(stored(&id, &device), Ok(None));
     }
 
     #[test]
