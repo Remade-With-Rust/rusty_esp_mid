@@ -76,6 +76,18 @@ impl Did {
         Did { pubkey, key: *key }
     }
 
+    /// From a 65-byte SEC1-uncompressed key; checks that the point is on the
+    /// curve. The compressed key is read off the bytes, which hold all of it.
+    pub(crate) fn from_uncompressed(sec1: &[u8]) -> Result<Self> {
+        let sec1: &[u8; 65] = sec1.try_into().map_err(|_| Error::InvalidFormat)?;
+        let key = VerifyingKey::from_sec1_bytes(sec1).map_err(|_| Error::Crypto)?;
+        let mut pubkey = [0u8; PUBKEY_LEN];
+        pubkey.copy_from_slice(&sec1[..PUBKEY_LEN]);
+        // SEC1: 2 for an even y, 3 for an odd one
+        pubkey[0] = 0x02 | (sec1[64] & 1);
+        Ok(Did { pubkey, key })
+    }
+
     /// The verifying key this identity is, as it was decoded and checked to be
     /// on the curve when the identity was built.
     pub(crate) const fn verifying_key(&self) -> &VerifyingKey {
@@ -229,6 +241,8 @@ mod tests {
                 k.did(),
                 Did::from_pubkey(compressed.as_bytes()).unwrap(),
                 Did::parse(&k.did().to_did_string()).unwrap(),
+                Did::from_verifying_key(k.verifying_key()),
+                Did::from_uncompressed(&k.pubkey_sec1_uncompressed()).unwrap(),
             ] {
                 assert_eq!(d.pubkey()[..], compressed.as_bytes()[..]);
                 assert_eq!(d.verifying_key(), k.verifying_key());
@@ -238,6 +252,22 @@ mod tests {
                 );
                 assert_eq!(d, k.did());
             }
+            // off the curve, the wrong tag, the wrong length
+            let sec1 = k.pubkey_sec1_uncompressed();
+            let mut off = sec1;
+            off[64] ^= 1;
+            assert_eq!(Did::from_uncompressed(&off), Err(Error::Crypto));
+            let mut tag = sec1;
+            tag[0] = 0x02;
+            assert_eq!(Did::from_uncompressed(&tag), Err(Error::Crypto));
+            assert_eq!(
+                Did::from_uncompressed(&sec1[..64]),
+                Err(Error::InvalidFormat)
+            );
+            assert_eq!(
+                Did::from_uncompressed(compressed.as_bytes()),
+                Err(Error::InvalidFormat)
+            );
         }
     }
 
