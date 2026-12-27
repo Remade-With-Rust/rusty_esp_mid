@@ -467,15 +467,16 @@ Counted, not timed: RV32IMAC instructions executed by the crate's own paths,
 exact and repeatable, base `6684992` against this branch, built with fat LTO
 at opt-level "s" (what most firmwares ship), "z" and 3. The store in the
 counts is `rusty_esp_core::nvs` over a RAM flash. Every output is hashed;
-the hashes are equal at every step, instrument and level. Nothing here was
+the hashes are equal at every step, instrument and level. This table is the
+whole branch, its three fixes included; the next one is change by change. Nothing here was
 timed on a board: flash waits and the cache are not in these numbers.
 
 | Instrument | before, "s" | after, "s" | "s" | "z" | 3 |
 |---|---|---|---|---|---|
-| boot, the identity (cached key, both DID strings) | 401,406 | 377,853 | -5.87 % | -5.57 % | -6.95 % |
-| ordinary boot, not adopted | 14,190 | 1,780 | -87.46 % | -85.96 % | -88.12 % |
-| ordinary boot of an adopted device | 482,597 | 426,671 | -11.59 % | -8.98 % | -10.02 % |
-| adoption statement: apply and read back, three boots | 3,094,346 | 2,852,853 | -7.80 % | -6.49 % | -6.76 % |
+| boot, the identity (cached key, both DID strings) | 401,406 | 377,841 | -5.87 % | -5.57 % | -6.95 % |
+| ordinary boot, not adopted | 14,190 | 1,780 | -87.46 % | -85.95 % | -88.12 % |
+| ordinary boot of an adopted device | 482,597 | 426,686 | -11.59 % | -8.98 % | -10.02 % |
+| adoption statement: apply and read back, three boots | 3,094,346 | 2,852,898 | -7.80 % | -6.49 % | -6.75 % |
 | statements refused | 1,313,964 | 1,151,988 | -12.33 % | -9.26 % | -10.66 % |
 | a stored v1 adoption read back and decoded twice | 35,865 | 26,635 | -25.74 % | -21.34 % | -25.91 % |
 | a stored v1 grant read back, four grant checks | 42,125 | 32,777 | -22.19 % | -22.96 % | -22.57 % |
@@ -486,8 +487,8 @@ timed on a board: flash waits and the cache are not in these numbers.
 | peering assertions, made and checked | 89,770,628 | 89,688,382 | -0.09 % | +0.06 % | -0.11 % |
 | caller assertions of an RPC | 43,572,754 | 43,543,852 | -0.07 % | +0.08 % | -0.08 % |
 | self-issued token | 32,692,534 | 32,642,095 | -0.15 % | +0.01 % | -0.18 % |
-| first boot that seals its settings | 346,689 | 337,671 | -2.60 % | -3.62 % | -2.74 % |
-| sealed settings at boot | 341,368 | 341,376 | +0.00 % | +0.02 % | +0.11 % |
+| first boot that seals its settings | 346,689 | 337,982 | -2.51 % | -3.57 % | -2.64 % |
+| sealed settings at boot | 341,368 | 341,692 | +0.09 % | +0.02 % | +0.21 % |
 
 What was done twice, one change a commit; each row is the count just before
 the change and just after it, on the instrument that shows it:
@@ -512,10 +513,20 @@ program whose frames happen to match, and the field arithmetic is called
 thousands of times. An early form of the base58 decoder cost a handshake
 +0.26 % that way; keeping both base58 directions out of line removed it, and
 the status change brought +0.10 % back. Against the base, a caller assertion
-stands at +0.08 % at "z" and peering at +0.06 %; the handshake gains.
+stands at +0.08 % at "z", peering at +0.06 % and the signed status at
++0.05 %; the handshake gains. In a second program over the same paths, whose
+frames differ, the signed status is -0.05 % and accepting an adoption 0.00 %
+at "z", which is why this is read as layout and was not reverted.
 
-x86-64 under callgrind, at "s", agrees in sign on the eleven instruments
-counted, with the same output hashes: identity 295,449 -> 268,891, status poll
+A second bench, written independently (twelve paths, whole boots among them),
+agrees: a camera's boot with an adoption statement and six status polls
+573,873 -> 516,223 (-10.05 %) at "s", the same with a v1 adoption -17.01 %,
+not adopted -16.87 %, one side of a link handshake -3.88 %. So reading the
+adoption into its own size, -87 % of an instrument that does nothing else, is
+about -9 % of a boot that is not adopted.
+
+x86-64 under callgrind, at "s", counted before the fixes below, agrees in sign
+on the eleven instruments counted, with the same output hashes: identity 295,449 -> 268,891, status poll
 146,967 -> 128,581, adopted boot 238,524 -> 179,366, handshake
 10,233,455 -> 10,083,051.
 
@@ -536,6 +547,18 @@ envelope. Test `an_envelope_that_replaced_a_statement_is_read_back`, seen to
 fail without the fix. Not fixed here: those writers also leave
 `mid.owner.prov` set, so a pin verified through the mesh still reads
 provisional; that belongs to them.
+
+**Fixed: secrets left on the stack.**
+
+- `DeviceKey::load` did not wipe the secret it read, and `store` passed on a
+  copy that nobody could wipe. Both zeroize it now, on errors too.
+- `SealedKv` cleared opened settings with `fill(0)`, which the compiler
+  removed: it is a store that nothing reads. In the RV32 build at "s",
+  `seal_in_place` held the one `memset` that makes its buffer and none that
+  clears it, before this branch as well. They are `zeroize` calls now, seen in
+  the disassembly, and `get` also wipes a value that was stored in the clear.
+  The cost is the last row of the first table: +316 instructions on a sealed
+  boot at "s" (+0.09 %), about the same at 3. Nobody pays it who does not seal.
 
 **Tried and dropped, with the number.**
 
@@ -561,8 +584,11 @@ scalar multiply does hold data-dependent carry branches there (`beq` over a
 `sltu`). The move to `p256` 0.14 is the fix and is a breaking release.
 
 **Gate.** `cargo test --workspace` 75 passed (64 unit, 3 no-panic, 8 oracle), and the
-64 unit tests again with crates.io's `serde_json` in place of the patched
-fork; `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt
+64 unit tests, before the wipes, again with crates.io's `serde_json` in place
+of the patched fork; base and branch linked side by side on random and damaged
+inputs (DIDs, capabilities, adoptions, statements, sealed stores, key caches,
+status bodies; three seeds on the final source) differ only in the adoption
+fix above; `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt
 --all --check` clean; the core compiles without `std` on `riscv32imac` and
 `riscv32imafc`, with and without `alloc`. `cargo deny check`: bans, licenses
 and sources ok, advisories refused for RUSTSEC-2026-0387 alone.
