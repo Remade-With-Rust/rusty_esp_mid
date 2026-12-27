@@ -23,6 +23,7 @@
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
+use p256::elliptic_curve::zeroize::Zeroize;
 use rusty_esp_core::error::{Error, Result};
 use rusty_esp_core::hal::{Kv, Rng};
 
@@ -113,11 +114,11 @@ impl<K: Kv, R: Rng> SealedKv<K, R> {
             }
             // in the clear, and longer than any value sealed
             if n > MAX_VALUE {
-                raw.fill(0);
+                raw[..n].zeroize();
                 return Err(Error::BufferTooSmall { needed: n });
             }
             let stored = self.put(key, &raw[..n]);
-            raw.fill(0);
+            raw[..n].zeroize();
             stored?;
             sealed += 1;
         }
@@ -138,11 +139,15 @@ impl<K: Kv, R: Rng> Kv for SealedKv<K, R> {
         let raw = &mut raw[..n];
         if !raw.starts_with(&MAGIC) {
             // stored in the clear, before sealing (or with no key)
-            let dst = out
-                .get_mut(..n)
-                .ok_or(Error::BufferTooSmall { needed: n })?;
-            dst.copy_from_slice(raw);
-            return Ok(Some(n));
+            let result = match out.get_mut(..n) {
+                Some(dst) => {
+                    dst.copy_from_slice(raw);
+                    Ok(Some(n))
+                }
+                None => Err(Error::BufferTooSmall { needed: n }),
+            };
+            raw.zeroize();
+            return result;
         }
         // a sealed value with no key to open it: say so, never guess
         let cipher = self.cipher.as_ref().ok_or(Error::Crypto)?;
@@ -164,7 +169,7 @@ impl<K: Kv, R: Rng> Kv for SealedKv<K, R> {
             }
             None => Err(Error::BufferTooSmall { needed: len }),
         };
-        body.fill(0);
+        body.zeroize();
         result
     }
 
