@@ -225,16 +225,22 @@ impl DeviceKey {
     /// Load the key from `kv`, or `Ok(None)` when none is stored.
     pub fn load(kv: &impl Kv, device_id: &str) -> Result<Option<Self>> {
         let mut secret = [0u8; 32];
-        match kv.get(Self::KV_KEY, &mut secret)? {
-            None => Ok(None),
-            Some(32) => Self::from_secret(&secret, device_id).map(Some),
-            Some(_) => Err(Error::Corrupt),
-        }
+        let out = match kv.get(Self::KV_KEY, &mut secret) {
+            Ok(None) => Ok(None),
+            Ok(Some(32)) => Self::from_secret(&secret, device_id).map(Some),
+            Ok(Some(_)) => Err(Error::Corrupt),
+            Err(e) => Err(e),
+        };
+        secret.zeroize();
+        out
     }
 
     /// Store the secret under [`Self::KV_KEY`].
     pub fn store(&self, kv: &mut impl Kv) -> Result<()> {
-        kv.put(Self::KV_KEY, &self.secret_bytes())
+        let mut secret = self.secret_bytes();
+        let stored = kv.put(Self::KV_KEY, &secret);
+        secret.zeroize();
+        stored
     }
 
     /// The `Kv` key of the public-key cache beside the secret: the 65-byte
