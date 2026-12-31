@@ -1751,13 +1751,13 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty_esp_core"
-version = "0.1.5"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb12b849e7dff56f2b29f05dadfa3254ceaf7c79de6ee9a13a953fb21a0cf4b1"
+checksum = "bd715e236bb1cbfd7f24fce018d5c0a180b73a892a28a1c06223895a3c0d5a18"
 
 [[package]]
 name = "rusty_esp_mid-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -1773,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_esp_mid-esp"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "embuild",
  "esp-hal",
@@ -1783,9 +1783,9 @@ dependencies = [
 
 [[package]]
 name = "rusty_esp_rtos"
-version = "0.1.5"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bf72d5f8ff99990e29c329cfd919811a6a2670c5dc3db57723800ae00b039b5"
+checksum = "5f4e87d884f03bd1b0bb109b21902d589f0f94c09003136fdff441d4ee8b2d8c"
 dependencies = [
  "rusty_rtos_core",
  "rusty_rtos_port-riscv",
