@@ -460,3 +460,135 @@ yet. Uncommitted.
 `FlashStorage` (each operation borrows it through a `RefCell`), the owner's
 settings and the identity as the setup session holds them. Moved here from
 two signal firmwares' copies; C13 uses it on the XIAO. Uncommitted.
+
+## Instruction counts: eleven fewer things done twice (2026-12-26)
+
+Counted, not timed: RV32IMAC instructions executed by the crate's own paths,
+exact and repeatable, base `6684992` against this branch, built with fat LTO
+at opt-level "s" (what most firmwares ship), "z" and 3. The store in the
+counts is `rusty_esp_core::nvs` over a RAM flash. Every output is hashed;
+the hashes are equal at every step, instrument and level. This table is the
+whole branch, its three fixes included; the next one is change by change. Nothing here was
+timed on a board: flash waits and the cache are not in these numbers.
+
+| Instrument | before, "s" | after, "s" | "s" | "z" | 3 |
+|---|---|---|---|---|---|
+| boot, the identity (cached key, both DID strings) | 401,406 | 377,841 | -5.87 % | -5.57 % | -6.95 % |
+| ordinary boot, not adopted | 14,190 | 1,780 | -87.46 % | -85.95 % | -88.12 % |
+| ordinary boot of an adopted device | 482,597 | 426,686 | -11.59 % | -8.98 % | -10.02 % |
+| adoption statement: apply and read back, three boots | 3,094,346 | 2,852,898 | -7.80 % | -6.49 % | -6.75 % |
+| statements refused | 1,313,964 | 1,151,988 | -12.33 % | -9.26 % | -10.66 % |
+| a stored v1 adoption read back and decoded twice | 35,865 | 26,635 | -25.74 % | -21.34 % | -25.91 % |
+| a stored v1 grant read back, four grant checks | 42,125 | 32,777 | -22.19 % | -22.96 % | -22.57 % |
+| v1 adoption on the wire, decoded and accepted | 28,265,091 | 28,212,409 | -0.19 % | -0.10 % | -0.19 % |
+| status, the plain poll x 8 | 103,261 | 92,922 | -10.01 % | -12.80 % | -6.72 % |
+| status, signed | 16,436,829 | 16,428,217 | -0.05 % | +0.05 % | -0.04 % |
+| link handshake, both sides | 41,199,337 | 40,628,502 | -1.39 % | -1.04 % | -1.45 % |
+| peering assertions, made and checked | 89,770,628 | 89,688,382 | -0.09 % | +0.06 % | -0.11 % |
+| caller assertions of an RPC | 43,572,754 | 43,543,852 | -0.07 % | +0.08 % | -0.08 % |
+| self-issued token | 32,692,534 | 32,642,095 | -0.15 % | +0.01 % | -0.18 % |
+| first boot that seals its settings | 346,689 | 337,982 | -2.51 % | -3.57 % | -2.64 % |
+| sealed settings at boot | 341,368 | 341,692 | +0.09 % | +0.02 % | +0.21 % |
+
+What was done twice, one change a commit; each row is the count just before
+the change and just after it, on the instrument that shows it:
+
+| Cause | Change | Instrument | "s" | "z" | 3 |
+|---|---|---|---|---|---|
+| A decoded point was thrown away and computed again | `Did` keeps the point its key was checked as | link handshake, both sides | 41,199,337 -> 40,645,648 (-1.34 %) | -1.13 % | -1.41 % |
+| A decoded point was thrown away and computed again | `DeviceKey` holds its `Did`, read off the cached 65 bytes | boot, the identity (cached key, both DID strings) | 401,757 -> 394,851 (-1.72 %) | -2.46 % | -1.24 % |
+| Base58 divided one digit at a time | encode, four digits a limb | boot, the identity (cached key, both DID strings) | 394,851 -> 377,853 (-4.30 %) | -3.68 % | -5.91 % |
+| Base58 divided one digit at a time | decode, five digits a limb | ordinary boot of an adopted device | 482,711 -> 477,741 (-1.03 %) | -0.60 % | -1.20 % |
+| Capability text was walked again and again | `Cap::parse`, one walk | a stored v1 adoption read back and decoded twice | 35,865 -> 33,601 (-6.31 %) | -12.63 % | -6.43 % |
+| Capability text was walked again and again | `Adoption::decode` checks each where it reads it | a stored v1 adoption read back and decoded twice | 33,601 -> 30,691 (-8.66 %) | -6.36 % | -7.79 % |
+| JSON was built, or checked, to be thrown away | a statement's fields picked, no `Value` tree | ordinary boot of an adopted device | 477,941 -> 447,137 (-6.45 %) | -5.55 % | -4.36 % |
+| JSON was built, or checked, to be thrown away | UTF-8 checked once a document | ordinary boot of an adopted device | 447,137 -> 441,341 (-1.30 %) | -1.38 % | -1.36 % |
+| JSON was built, or checked, to be thrown away | status fields straight into the served map | status, the plain poll x 8 | 103,263 -> 92,922 (-10.01 %) | -12.97 % | -6.72 % |
+| A read was sized to the largest value, or done twice | the adoption, in a buffer of its own size | ordinary boot, not adopted | 14,190 -> 1,780 (-87.46 %) | -85.96 % | -88.12 % |
+| A read was sized to the largest value, or done twice | `seal_in_place`, one read a key | first boot that seals its settings | 346,689 -> 337,671 (-2.60 %) | -3.67 % | -2.84 % |
+
+At "z" the curve paths move by up to 0.3 % either way for a reason that is not
+in this crate: LLVM's outliner shares a prologue between any functions of the
+program whose frames happen to match, and the field arithmetic is called
+thousands of times. An early form of the base58 decoder cost a handshake
++0.26 % that way; keeping both base58 directions out of line removed it, and
+the status change brought +0.10 % back. Against the base, a caller assertion
+stands at +0.08 % at "z", peering at +0.06 % and the signed status at
++0.05 %; the handshake gains. In a second program over the same paths, whose
+frames differ, the signed status is -0.05 % and accepting an adoption 0.00 %
+at "z", which is why this is read as layout and was not reverted.
+
+A second bench, written independently (twelve paths, whole boots among them),
+agrees: a camera's boot with an adoption statement and six status polls
+573,873 -> 516,223 (-10.05 %) at "s", the same with a v1 adoption -17.01 %,
+not adopted -16.87 %, one side of a link handshake -3.88 %. So reading the
+adoption into its own size, -87 % of an instrument that does nothing else, is
+about -9 % of a boot that is not adopted.
+
+x86-64 under callgrind, at "s", counted before the fixes below, agrees in sign
+on the eleven instruments counted, with the same output hashes: identity 295,449 -> 268,891, status poll
+146,967 -> 128,581, adopted boot 238,524 -> 179,366, handshake
+10,233,455 -> 10,083,051.
+
+Heap allocations: an ordinary boot of an adopted device 88 -> 16, eight
+status polls 140 -> 116.
+
+What bounds the rest: a curve operation. One check that a compressed key is
+on the curve is about 254,000 instructions, so an adopted device's boot
+cannot go far below that; handshake, peering, assertion and token are nearly
+all P-256, whose arithmetic was not touched. `Did` grew from 33 to about
+100 bytes.
+
+**Fixed: a v1 adoption that replaced a statement read as "not adopted".**
+`apply` leaves a kind key beside a statement; the mesh and the setup session
+write a v1 envelope under the same adoption key and do not remove it.
+`stored` now reads bytes that begin with the envelope's domain as an
+envelope. Test `an_envelope_that_replaced_a_statement_is_read_back`, seen to
+fail without the fix. Those writers also left `mid.owner.prov` set, so a pin
+verified through the mesh read provisional for good. Fixed 2026-12-30 on both
+sides: they clear it, and `stored` never calls an envelope provisional.
+
+**Fixed: secrets left on the stack.**
+
+- `DeviceKey::load` did not wipe the secret it read, and `store` passed on a
+  copy that nobody could wipe. Both zeroize it now, on errors too.
+- `SealedKv` cleared opened settings with `fill(0)`, which the compiler
+  removed: it is a store that nothing reads. In the RV32 build at "s",
+  `seal_in_place` held the one `memset` that makes its buffer and none that
+  clears it, before this branch as well. They are `zeroize` calls now, seen in
+  the disassembly, and `get` also wipes a value that was stored in the clear.
+  The cost is the last row of the first table: +316 instructions on a sealed
+  boot at "s" (+0.09 %), about the same at 3. Nobody pays it who does not seal.
+
+**Tried and dropped, with the number.**
+
+- One DID string written once and reused for the multibase and the
+  controller of a token: -57,451 of 32.7 M before the new encoder, about
+  0.05 % after it. Not worth its code.
+- Keeping only the y bytes beside the key, not the point: +15,157 on the
+  adoption path, because every use had to load and check the point again.
+- Comparing a grant as text instead of parsing it: -2,281 of 36,833 on the
+  stored grant, exact over every short string, but no firmware calls
+  `Adoption::grants` today. Left out.
+- Skipping the signature or DID check of a stored adoption: not tried. The
+  store is a trust boundary.
+
+**Advisories.** tokio (host tests only) 1.53.2 -> 1.55.0 clears the unsound
+`AsyncFd` advisory. RUSTSEC-2026-0387 stays open and is not ignored:
+`crypto-bigint` 0.5.5 comes with `p256` 0.13, the fixed line (0.7.6 and later)
+needs `p256` 0.14, and `VerifyingKey` is in this crate's public API and in
+`mid-signer`'s. It reaches us: signing adds and subtracts secret scalars with
+that crate. In our RV32 build at "s" those two functions
+(`Uint::add_mod`, `sub_mod`) branch on loop counters alone; `p256`'s own
+scalar multiply does hold data-dependent carry branches there (`beq` over a
+`sltu`). The move to `p256` 0.14 is the fix and is a breaking release.
+
+**Gate.** `cargo test --workspace` 75 passed (64 unit, 3 no-panic, 8 oracle), and the
+64 unit tests, before the wipes, again with crates.io's `serde_json` in place
+of the patched fork; base and branch linked side by side on random and damaged
+inputs (DIDs, capabilities, adoptions, statements, sealed stores, key caches,
+status bodies; three seeds on the final source) differ only in the adoption
+fix above; `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt
+--all --check` clean; the core compiles without `std` on `riscv32imac` and
+`riscv32imafc`, with and without `alloc`. `cargo deny check`: bans, licenses
+and sources ok, advisories refused for RUSTSEC-2026-0387 alone.

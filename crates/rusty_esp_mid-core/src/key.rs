@@ -76,9 +76,13 @@ impl fmt::Debug for DeviceId {
 /// from beside the secret instead; signing is the same RFC 6979 call
 /// `SigningKey` makes, so every signature is the one it would have made
 /// (round 2, R7; the tests pin both).
+///
+/// The public key is held as the [`Did`] it certifies, which carries the
+/// decoded point too: [`DeviceKey::did`] is asked for all through a boot, and
+/// each answer would otherwise convert the point's coordinates back to bytes.
 pub struct DeviceKey {
     secret: NonZeroScalar,
-    public: VerifyingKey,
+    did: Did,
     device_id: DeviceId,
 }
 
@@ -88,12 +92,17 @@ impl Drop for DeviceKey {
     }
 }
 
-/// The scalar and its public key, when `secret` is a valid scalar (not zero,
+/// The scalar and its public identity, when `secret` is a valid scalar (not zero,
 /// below the group order -- what `SigningKey::from_bytes` accepts).
-fn derive(secret: &[u8; 32]) -> Option<(NonZeroScalar, VerifyingKey)> {
+fn derive(secret: &[u8; 32]) -> Option<(NonZeroScalar, Did)> {
     let nz: NonZeroScalar = Option::from(NonZeroScalar::from_repr((*secret).into()))?;
-    let public = VerifyingKey::from(PublicKey::from_secret_scalar(&nz));
-    Some((nz, public))
+    let did = public_did(&nz);
+    Some((nz, did))
+}
+
+/// The scalar multiplication.
+fn public_did(secret: &NonZeroScalar) -> Did {
+    Did::from_verifying_key(&VerifyingKey::from(PublicKey::from_secret_scalar(secret)))
 }
 
 /// HMAC-SHA256 under a 32-byte key (RFC 2104), over the parts in order.
@@ -156,11 +165,11 @@ impl DeviceKey {
         let mut secret = [0u8; 32];
         for _ in 0..Self::GENERATE_ATTEMPTS {
             rng.fill(&mut secret)?;
-            if let Some((secret_scalar, public)) = derive(&secret) {
+            if let Some((secret_scalar, did)) = derive(&secret) {
                 secret.zeroize();
                 return Ok(DeviceKey {
                     secret: secret_scalar,
-                    public,
+                    did,
                     device_id,
                 });
             }
@@ -172,10 +181,10 @@ impl DeviceKey {
     /// Rebuild from a stored 32-byte secret scalar.
     pub fn from_secret(secret: &[u8; 32], device_id: &str) -> Result<Self> {
         let device_id = DeviceId::new(device_id)?;
-        let (secret, public) = derive(secret).ok_or(Error::Crypto)?;
+        let (secret, did) = derive(secret).ok_or(Error::Crypto)?;
         Ok(DeviceKey {
             secret,
-            public,
+            did,
             device_id,
         })
     }
@@ -195,19 +204,19 @@ impl DeviceKey {
     /// The identity this key certifies.
     #[must_use]
     pub fn did(&self) -> Did {
-        Did::from_verifying_key(&self.public)
+        self.did
     }
 
     /// The verifying key.
     #[must_use]
     pub fn verifying_key(&self) -> &VerifyingKey {
-        &self.public
+        self.did.verifying_key()
     }
 
     /// The 65-byte SEC1-uncompressed public key — the form a roster entry holds.
     #[must_use]
     pub fn pubkey_sec1_uncompressed(&self) -> [u8; 65] {
-        let point = self.public.to_encoded_point(false);
+        let point = self.did.verifying_key().to_encoded_point(false);
         let mut out = [0u8; 65];
         out.copy_from_slice(point.as_bytes());
         out
@@ -216,16 +225,22 @@ impl DeviceKey {
     /// Load the key from `kv`, or `Ok(None)` when none is stored.
     pub fn load(kv: &impl Kv, device_id: &str) -> Result<Option<Self>> {
         let mut secret = [0u8; 32];
-        match kv.get(Self::KV_KEY, &mut secret)? {
-            None => Ok(None),
-            Some(32) => Self::from_secret(&secret, device_id).map(Some),
-            Some(_) => Err(Error::Corrupt),
-        }
+        let out = match kv.get(Self::KV_KEY, &mut secret) {
+            Ok(None) => Ok(None),
+            Ok(Some(32)) => Self::from_secret(&secret, device_id).map(Some),
+            Ok(Some(_)) => Err(Error::Corrupt),
+            Err(e) => Err(e),
+        };
+        secret.zeroize();
+        out
     }
 
     /// Store the secret under [`Self::KV_KEY`].
     pub fn store(&self, kv: &mut impl Kv) -> Result<()> {
-        kv.put(Self::KV_KEY, &self.secret_bytes())
+        let mut secret = self.secret_bytes();
+        let stored = kv.put(Self::KV_KEY, &secret);
+        secret.zeroize();
+        stored
     }
 
     /// The `Kv` key of the public-key cache beside the secret: the 65-byte
@@ -269,17 +284,17 @@ impl DeviceKey {
                 diff |= a ^ b;
             }
             if core::hint::black_box(diff) == 0 {
-                if let Ok(public) = VerifyingKey::from_sec1_bytes(point) {
+                if let Ok(did) = Did::from_uncompressed(point) {
                     return Ok(DeviceKey {
                         secret: scalar,
-                        public,
+                        did,
                         device_id: id,
                     });
                 }
             }
         }
         let key = DeviceKey {
-            public: VerifyingKey::from(PublicKey::from_secret_scalar(&scalar)),
+            did: public_did(&scalar),
             secret: scalar,
             device_id: id,
         };
@@ -370,8 +385,7 @@ impl DeviceKey {
     /// Callers derive session keys from it with HKDF and a context string;
     /// never use the raw secret as a key.
     pub fn shared_secret(&self, their: &Did) -> Result<[u8; 32]> {
-        let their_pk =
-            p256::PublicKey::from_sec1_bytes(their.pubkey()).map_err(|_| Error::Crypto)?;
+        let their_pk = PublicKey::from(their.verifying_key());
         let shared = p256::ecdh::diffie_hellman(self.secret, their_pk.as_affine());
         let mut out = [0u8; 32];
         out.copy_from_slice(shared.raw_secret_bytes());

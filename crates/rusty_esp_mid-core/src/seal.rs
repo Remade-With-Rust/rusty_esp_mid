@@ -23,6 +23,7 @@
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
+use p256::elliptic_curve::zeroize::Zeroize;
 use rusty_esp_core::error::{Error, Result};
 use rusty_esp_core::hal::{Kv, Rng};
 
@@ -102,15 +103,24 @@ impl<K: Kv, R: Rng> SealedKv<K, R> {
         }
         let mut sealed = 0;
         for key in keys {
-            if self.is_sealed(key)? == Some(false) {
-                let mut plain = [0u8; MAX_VALUE];
-                let Some(n) = self.inner.get(key, &mut plain)? else {
-                    continue;
-                };
-                self.put(key, &plain[..n])?;
-                plain.fill(0);
-                sealed += 1;
+            // one read answers both questions: whether it is sealed, and
+            // what it holds when it is not
+            let mut raw = [0u8; MAX_VALUE + OVERHEAD];
+            let Some(n) = self.inner.get(key, &mut raw)? else {
+                continue;
+            };
+            if raw[..n].starts_with(&MAGIC) {
+                continue;
             }
+            // in the clear, and longer than any value sealed
+            if n > MAX_VALUE {
+                raw[..n].zeroize();
+                return Err(Error::BufferTooSmall { needed: n });
+            }
+            let stored = self.put(key, &raw[..n]);
+            raw[..n].zeroize();
+            stored?;
+            sealed += 1;
         }
         Ok(sealed)
     }
@@ -129,11 +139,15 @@ impl<K: Kv, R: Rng> Kv for SealedKv<K, R> {
         let raw = &mut raw[..n];
         if !raw.starts_with(&MAGIC) {
             // stored in the clear, before sealing (or with no key)
-            let dst = out
-                .get_mut(..n)
-                .ok_or(Error::BufferTooSmall { needed: n })?;
-            dst.copy_from_slice(raw);
-            return Ok(Some(n));
+            let result = match out.get_mut(..n) {
+                Some(dst) => {
+                    dst.copy_from_slice(raw);
+                    Ok(Some(n))
+                }
+                None => Err(Error::BufferTooSmall { needed: n }),
+            };
+            raw.zeroize();
+            return result;
         }
         // a sealed value with no key to open it: say so, never guess
         let cipher = self.cipher.as_ref().ok_or(Error::Crypto)?;
@@ -155,7 +169,7 @@ impl<K: Kv, R: Rng> Kv for SealedKv<K, R> {
             }
             None => Err(Error::BufferTooSmall { needed: len }),
         };
-        body.fill(0);
+        body.zeroize();
         result
     }
 
@@ -292,6 +306,27 @@ mod tests {
             0,
             "once"
         );
+    }
+
+    #[test]
+    fn a_value_too_long_to_seal_is_refused_and_left_as_it_was() {
+        for len in [
+            MAX_VALUE + 1,
+            MAX_VALUE + OVERHEAD,
+            MAX_VALUE + OVERHEAD + 1,
+        ] {
+            let mut kv = sealed();
+            kv.inner.put("wifi.ssid", b"home").unwrap();
+            kv.inner.put("long", &std::vec![7u8; len]).unwrap();
+            kv.inner.put("wifi.psk", b"hunter22").unwrap();
+            assert_eq!(
+                kv.seal_in_place(&["wifi.ssid", "long", "wifi.psk"]),
+                Err(Error::BufferTooSmall { needed: len })
+            );
+            assert_eq!(kv.is_sealed("wifi.ssid").unwrap(), Some(true));
+            assert_eq!(raw(&kv, "long").len(), len.min(512));
+            assert_eq!(raw(&kv, "wifi.psk"), b"hunter22", "not reached");
+        }
     }
 
     #[test]

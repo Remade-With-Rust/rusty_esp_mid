@@ -21,6 +21,15 @@ pub use mid_signer::{DeviceSigner, canonical_bytes};
 /// given today; the oracle test pins that so the difference is never silent.
 pub fn verify_prehash(pubkey_sec1: &[u8], prehash: &[u8; 32], signature: &[u8; 64]) -> Result<()> {
     let key = VerifyingKey::from_sec1_bytes(pubkey_sec1).map_err(|_| Error::Crypto)?;
+    verify_prehash_under(&key, prehash, signature)
+}
+
+/// [`verify_prehash`] under a key already decoded (a [`crate::Did`]'s own).
+pub(crate) fn verify_prehash_under(
+    key: &VerifyingKey,
+    prehash: &[u8; 32],
+    signature: &[u8; 64],
+) -> Result<()> {
     let sig = Signature::from_slice(signature).map_err(|_| Error::Crypto)?;
     if sig.normalize_s().is_some() {
         return Err(Error::Crypto);

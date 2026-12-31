@@ -48,7 +48,7 @@ alloc-rung = ["rusty_esp_mid-core/alloc"]
 kairos = ["dep:rusty_esp_rtos"]
 
 [dependencies]
-esp-hal = { version = "=1.2.0", features = ["esp32s3"] }
+esp-hal = { version = "1.2.3", features = ["esp32s3"] }
 esp-alloc = { version = "=0.11.0", features = ["esp32s3"] }
 esp-bootloader-esp-idf = { version = "=0.6.0", features = ["esp32s3"] }
 esp-println = { version = "=0.18.0", features = ["esp32s3"] }
@@ -64,10 +64,10 @@ rusty_esp_mid-esp = { path = "../../crates/rusty_esp_mid-esp", default-features 
 # ("failed to load manifest for dependency rusty_esp_core: No such file or
 # directory"), which is what the CI firmware job was failing on. The
 # gitignored .cargo/config.toml patches these to the local checkouts.
-rusty_esp_core = { version = "0.1", default-features = false }
+rusty_esp_core = { version = "0.1.6", default-features = false }
 # The RTOS seam, never `rusty_rtos_port-*` directly. See the seam's README
 # for the `xtensa-lx-rt` links-crate joint this firmware already satisfies.
-rusty_esp_rtos = { version = "0.1", default-features = false, features = ["port"], optional = true }
+rusty_esp_rtos = { version = "0.1.6", default-features = false, features = ["port"], optional = true }
 
 [profile.release]
 opt-level = 3
