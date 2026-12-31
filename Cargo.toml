@@ -42,7 +42,7 @@ rusty_esp_mid-esp = { path = "crates/rusty_esp_mid-esp", version = "0.1.4", defa
 # firmware put TWO copies of rusty_esp_core in that graph -- same
 # version, different sources -- so `nvs::Flash` became two unrelated
 # traits. A closure has to be consistently published or consistently git.
-rusty_esp_core = { version = "0.1.2", default-features = false }
+rusty_esp_core = { version = "0.1.5", default-features = false }
 
 # Crypto — RustCrypto only, pinned to the majors the `mid` repository uses so
 # the whole family agrees on one P-256 and one SHA-2 in a build graph.
@@ -60,15 +60,15 @@ base64 = { version = "0.22", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 
-# Host-side oracles for the tests: the real `mid` crates, by git.
+# Host-side oracles for the tests: the real `mid` crates.
 mid-types = { version = "0.2.0", default-features = false }
 mid-signer = { version = "0.2.0", default-features = false }
-mid-verify = { git = "https://github.com/Remade-With-Rust/mid", rev = "0967119", version = "0.2" }
-mid-issuer = { git = "https://github.com/Remade-With-Rust/mid", rev = "0967119", version = "0.2" }
-kms-types = { git = "https://github.com/Remade-With-Rust/mid", rev = "0967119", version = "0.2" }
-kms-verifier = { git = "https://github.com/Remade-With-Rust/mid", rev = "0967119", version = "0.2" }
-kms-client = { git = "https://github.com/Remade-With-Rust/mid", rev = "0967119", version = "0.2", default-features = false }
-mata-cap = { git = "https://github.com/Remade-With-Rust/mid", rev = "0967119", version = "0.2" }
+mid-verify = { version = "0.4.0" }
+mid-issuer = { version = "0.4.0" }
+kms-types = { version = "0.3.0" }
+kms-verifier = { version = "0.3.0" }
+kms-client = { version = "0.3.1", default-features = false }
+mata-cap = { version = "0.2.0" }
 
 [profile.release]
 lto = "thin"
@@ -94,11 +94,4 @@ codegen-units = 1
 # exists because `[patch]` matches on PACKAGE name and the fork's package is
 # `rusty_json_turbo`. See that repository's `crates/serde_json-shim/`.
 [patch.crates-io]
-# mid-types and mid-signer 0.2.0 were published from this branch (2026-09-16).
-# The dev-dependencies above still come from the branch and carry their own
-# path copies of these two crates; the patch makes the registry versions
-# resolve to the same source, so a test build has one `DeviceSigner`, not
-# two. Patches are ignored on publish, where only the registry versions apply.
-mid-types = { git = "https://github.com/Remade-With-Rust/mid", rev = "0967119", version = "0.2" }
-mid-signer = { git = "https://github.com/Remade-With-Rust/mid", rev = "0967119", version = "0.2" }
-serde_json = { git = "https://github.com/Remade-With-Rust/rusty_json_turbo", branch = "master" }
+serde_json = { git = "https://github.com/Remade-With-Rust/rusty_json_turbo", tag = "rusty_json_turbo-v0.3.3" }

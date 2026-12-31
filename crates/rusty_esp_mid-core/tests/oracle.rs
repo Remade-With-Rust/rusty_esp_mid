@@ -6,6 +6,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+// The published kms-client has a `DeviceSigner` of its own, beside mid-signer's.
+use kms_client::DeviceSigner as _;
 use kms_types::{DidDocumentV2, RosterEntry};
 use kms_verifier::{InMemoryDidResolver, InMemoryNonceStore, Verifier};
 use p256::ecdsa::{SigningKey, VerifyingKey};
