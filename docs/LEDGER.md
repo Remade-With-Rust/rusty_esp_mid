@@ -544,9 +544,9 @@ all P-256, whose arithmetic was not touched. `Did` grew from 33 to about
 write a v1 envelope under the same adoption key and do not remove it.
 `stored` now reads bytes that begin with the envelope's domain as an
 envelope. Test `an_envelope_that_replaced_a_statement_is_read_back`, seen to
-fail without the fix. Not fixed here: those writers also leave
-`mid.owner.prov` set, so a pin verified through the mesh still reads
-provisional; that belongs to them.
+fail without the fix. Those writers also left `mid.owner.prov` set, so a pin
+verified through the mesh read provisional for good. Fixed 2026-12-30 on both
+sides: they clear it, and `stored` never calls an envelope provisional.
 
 **Fixed: secrets left on the stack.**
 
