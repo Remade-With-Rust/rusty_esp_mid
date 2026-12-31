@@ -48,7 +48,7 @@ alloc-rung = ["rusty_esp_mid-core/alloc"]
 kairos = ["dep:rusty_esp_rtos"]
 
 [dependencies]
-esp-hal = { version = "=1.2.0", features = ["esp32s3"] }
+esp-hal = { version = "1.2.3", features = ["esp32s3"] }
 esp-alloc = { version = "=0.11.0", features = ["esp32s3"] }
 esp-bootloader-esp-idf = { version = "=0.6.0", features = ["esp32s3"] }
 esp-println = { version = "=0.18.0", features = ["esp32s3"] }
