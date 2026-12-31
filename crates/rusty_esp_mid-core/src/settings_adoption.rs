@@ -405,6 +405,7 @@ pub struct Stored {
     /// The stored bytes: the statement container, or the v1 envelope.
     pub bytes: Vec<u8>,
     /// The pin was taken on a structural check only ([`KV_PIN_PROVISIONAL`]).
+    /// Never of a v1 envelope: its signature was verified before it was stored.
     pub provisional: bool,
 }
 
@@ -422,9 +423,10 @@ impl Stored {
 
 /// The adoption in `identity`, if it holds one for `my_did`: a statement
 /// [`apply`] stored (its kind key says so), or a v1 envelope stored by the
-/// mesh's adoption or the setup session. Those write no kind key and do not
-/// remove one a statement left, so bytes that begin as an envelope does are
-/// read as one whatever the kind key says; no JSON begins that way. Bytes
+/// mesh's adoption or the setup session. Those write no kind key and may not
+/// remove the kind or the provisional mark a statement left, so bytes that
+/// begin as an envelope does are read as one, with a verified pin, whatever
+/// those keys say; no JSON begins that way. Bytes
 /// that parse as neither, or that name another device, are not presented:
 /// `None`.
 pub fn stored<I: Kv + ?Sized>(identity: &I, my_did: &str) -> Result<Option<Stored>> {
@@ -440,10 +442,11 @@ pub fn stored<I: Kv + ?Sized>(identity: &I, my_did: &str) -> Result<Option<Store
         Err(Error::BufferTooSmall { .. }) => return Ok(None),
         Err(e) => return Err(e),
     };
-    let mut flag = [0u8; 1];
-    let provisional =
-        matches!(identity.get(KV_PIN_PROVISIONAL, &mut flag), Ok(Some(1))) && flag[0] == 1;
     let is_statement = is_statement && !bytes.starts_with(crate::adoption::ADOPTION_DOMAIN);
+    let mut flag = [0u8; 1];
+    let provisional = is_statement
+        && matches!(identity.get(KV_PIN_PROVISIONAL, &mut flag), Ok(Some(1)))
+        && flag[0] == 1;
     let (owner_did, kind) = if is_statement {
         match check_statement(&bytes, my_did) {
             Ok(c) => (c.owner_did, KIND_MATA_STATEMENT),
@@ -715,8 +718,10 @@ mod tests {
         assert_eq!(got.kind, crate::status::KIND_ADOPTION_V1);
         assert_eq!(got.owner_did, owner);
         assert_eq!(got.bytes, env);
-        // the mark is not this function's to clear
-        assert!(got.provisional);
+        // the envelope's signature was verified: the mark was the statement's
+        let mut flag = [0u8; 1];
+        assert_eq!(id.get(KV_PIN_PROVISIONAL, &mut flag), Ok(Some(1)));
+        assert!(!got.provisional);
         assert_eq!(stored(&id, &other), Ok(None));
         // and a broken one is still not presented
         env[20] ^= 0xFF;
